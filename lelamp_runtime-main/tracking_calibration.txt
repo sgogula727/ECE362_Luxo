@@ -1,0 +1,10 @@
+/* ---- paste into src/lamp_control.c (replace the old values) ---- */
+static const float HOME_DEG[NJ]  = {     7.6f,   109.9f,   -68.6f,   -22.3f };
+static const float SLEEP_DEG[NJ] = {     0.8f,   110.0f,  -140.4f,   -22.1f };
+static const joint_cal_t lamp_cal[NJ] = {
+    /* offset  sign    min      max  (model deg) */
+    {    91.9f, -1.0f,  -172.0f,   176.8f },  /* yaw */
+    {   180.2f, -1.0f,    -1.5f,   180.8f },  /* base */
+    {    55.5f, -1.0f,  -117.6f,    55.7f },  /* elbow */
+    {    71.3f, -1.0f,   -84.9f,    97.4f },  /* wrist */
+};

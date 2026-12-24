@@ -1,0 +1,368 @@
+// OV7670 camera test for the Purdue Proton (RP2350B)
+//
+// Camera control uses SCCB implemented exactly per the OmniVision SCCB spec
+// (bit-banged, open-drain, 100 kHz). SCCB's 9th bit is a "don't care" bit, so
+// unlike hardware I2C we never abort on a missing ACK - we just report it.
+//
+// Before talking SCCB, it checks that XCLK, PCLK and VSYNC are actually
+// toggling, which proves the camera is powered and clocked.
+//
+// Frames: 160x120 YUV422 captured with PIO + DMA. Y (brightness) is extracted,
+// sent as the full 160x120 picture, and sent to the PC through the
+// debugger UART (GP0 -> debugger RX, GP1 -> debugger TX). Run viewer.py.
+
+#include <stdio.h>
+#include "pico/stdlib.h"
+#include "hardware/uart.h"
+#include "hardware/pio.h"
+#include "hardware/dma.h"
+#include "hardware/pwm.h"
+#include "ov7670.pio.h"
+
+// ---------------- Pin map (Proton) ----------------
+#define PIN_D0     2    // D0-D7 = GP2-GP9 (consecutive, for PIO)
+#define PIN_PCLK   10   // also hard-coded in ov7670.pio
+#define PIN_HREF   11
+#define PIN_VSYNC  12   // also hard-coded in ov7670.pio
+#define PIN_RESET  13   // RESET#: 0 = reset, 1 = normal
+#define PIN_PWDN   14   // PWDN:   0 = normal, 1 = power down
+#define PIN_XCLK   15   // clock into camera (10-48 MHz, 45-55% duty)
+#define PIN_SDA    18   // SIO_D (needs pull-up to 3.3V)
+#define PIN_SCL    19   // SIO_C (needs pull-up to 3.3V)
+
+#define CAM_BAUD   3000000    // must match viewer.py and platformio.ini
+// Full 160x120 picture is always sent (no crop, no shrink).
+//   At 3 Mbaud (if the debugger keeps up):
+//   PIXEL_BITS 8 -> 19.2 KB/frame, ~15 fps     (256 shades, full quality)  <- current
+//   PIXEL_BITS 4 ->  9.6 KB/frame, ~30 fps     (16 shades of gray)
+//   If 3 Mbaud drops data, go back to 2000000 (8-bit ~10 fps)
+#define PIXEL_BITS 8
+#define BRIGHTNESS 0x20       // 0x00 = normal, 0x10-0x40 = brighter (bit 7 set = darker)
+#define LOCK_EXPOSURE 1       // 1 = auto-adjust for 2 s at startup, then freeze brightness
+                              // 0 = keep auto-adjusting (smoothly) forever
+#define Y_OFFSET   0          // byte order fix: 0 = YUYV; set 1 if image looks wrong
+
+// Datasheet: "slave addresses are 42 for write and 43 for read"
+#define SCCB_W     0x42
+#define SCCB_R     0x43
+#define SCCB_HALF_US 5        // 5 us half-period = 100 kHz (spec max 400 kHz)
+
+#define W 160
+#define H 120
+#define FRAME_BYTES (W * H * 2)
+
+#define HDR 5                                   // 4 magic bytes + 1 mode byte
+#define OUT_MAX (HDR + W * H)
+#define MODE_GRAY8_160  0                       // mode byte: 160x120, 8 bits/pixel
+#define MODE_GRAY4_160  5                       // mode byte: 160x120, 4 bits/pixel
+
+static uint32_t frame[FRAME_BYTES / 4];         // raw YUYV from camera
+static uint8_t  out[2][OUT_MAX];                // two send buffers (ping-pong)
+static uint8_t  gray[W * H];                    // 160x120 brightness (Y) image
+
+// Y extraction: YUYV -> 160x120 grayscale
+static void extract_y(const uint8_t *yuyv) {
+    for (int i = 0; i < W * H; i++) gray[i] = yuyv[2 * i + Y_OFFSET];
+}
+
+static char msg[96];
+
+static void say(const char *s) { uart_puts(uart0, s); }
+
+// =====================================================================
+// SCCB (bit-banged, open drain)
+//   "0" = pin driven low (output, value 0)
+//   "1" = pin released (input) -> pull-up resistor makes it high
+// =====================================================================
+static inline void scl_low(void) { gpio_set_dir(PIN_SCL, GPIO_OUT); }
+static inline void sda_low(void) { gpio_set_dir(PIN_SDA, GPIO_OUT); }
+static inline void sda_rel(void) { gpio_set_dir(PIN_SDA, GPIO_IN); }
+static inline void dly(void)     { sleep_us(SCCB_HALF_US); }
+
+static void scl_rel(void) {
+    gpio_set_dir(PIN_SCL, GPIO_IN);
+    // allow the slave to hold SCL low (clock stretching), max 1 ms
+    absolute_time_t t = make_timeout_time_us(1000);
+    while (!gpio_get(PIN_SCL) && !time_reached(t)) tight_loop_contents();
+}
+
+static void sccb_init(void) {
+    gpio_init(PIN_SDA); gpio_put(PIN_SDA, 0); gpio_set_dir(PIN_SDA, GPIO_IN); gpio_pull_up(PIN_SDA);
+    gpio_init(PIN_SCL); gpio_put(PIN_SCL, 0); gpio_set_dir(PIN_SCL, GPIO_IN); gpio_pull_up(PIN_SCL);
+}
+
+static void sccb_start(void) {      // SDA falls while SCL high
+    sda_rel(); scl_rel(); dly();
+    sda_low(); dly();
+    scl_low(); dly();
+}
+
+static void sccb_stop(void) {       // SDA rises while SCL high
+    sda_low(); dly();
+    scl_rel(); dly();
+    sda_rel(); dly();
+}
+
+// Sends 8 bits MSB first + the 9th "don't care" bit. Returns 1 if slave pulled SDA low.
+static int sccb_write_byte(uint8_t b) {
+    for (int i = 7; i >= 0; i--) {
+        if (b & (1u << i)) sda_rel(); else sda_low();
+        dly();
+        scl_rel(); dly();
+        scl_low();
+    }
+    sda_rel(); dly();               // 9th bit: release SDA
+    scl_rel(); dly();
+    int ack = !gpio_get(PIN_SDA);
+    scl_low(); dly();
+    return ack;
+}
+
+// Reads 8 bits MSB first, then master sends NA (1) as the 9th bit.
+static uint8_t sccb_read_byte(void) {
+    uint8_t b = 0;
+    sda_rel();
+    for (int i = 0; i < 8; i++) {
+        dly();
+        scl_rel(); dly();
+        b = (b << 1) | (gpio_get(PIN_SDA) ? 1 : 0);
+        scl_low();
+    }
+    sda_rel(); dly();               // NA bit = 1
+    scl_rel(); dly();
+    scl_low(); dly();
+    return b;
+}
+
+// 3-phase write: ID, sub-address, data
+static int sccb_write(uint8_t reg, uint8_t val) {
+    sccb_start();
+    int a1 = sccb_write_byte(SCCB_W);
+    int a2 = sccb_write_byte(reg);
+    int a3 = sccb_write_byte(val);
+    sccb_stop();
+    sleep_ms(1);
+    return a1 && a2 && a3;
+}
+
+// 2-phase write (ID, sub-address) + stop, then 2-phase read (ID, data)
+static uint8_t sccb_read(uint8_t reg, int *acked) {
+    sccb_start();
+    int a1 = sccb_write_byte(SCCB_W);
+    int a2 = sccb_write_byte(reg);
+    sccb_stop();
+    dly();
+    sccb_start();
+    int a3 = sccb_write_byte(SCCB_R);
+    uint8_t v = sccb_read_byte();
+    sccb_stop();
+    if (acked) *acked = a1 && a2 && a3;
+    return v;
+}
+
+// =====================================================================
+// Signal checks
+// =====================================================================
+static int count_toggles(uint pin, int samples) {
+    int t = 0, last = gpio_get(pin);
+    for (int i = 0; i < samples; i++) {
+        int v = gpio_get(pin);
+        if (v != last) { t++; last = v; }
+    }
+    return t;
+}
+
+static int count_toggles_ms(uint pin, int ms) {
+    int t = 0, last = gpio_get(pin);
+    absolute_time_t end = make_timeout_time_ms(ms);
+    while (!time_reached(end)) {
+        int v = gpio_get(pin);
+        if (v != last) { t++; last = v; }
+    }
+    return t;
+}
+
+// =====================================================================
+// XCLK: 150 MHz / 12 = 12.5 MHz, 50% duty, via PWM
+// =====================================================================
+static void xclk_init(void) {
+    gpio_set_function(PIN_XCLK, GPIO_FUNC_PWM);
+    gpio_set_drive_strength(PIN_XCLK, GPIO_DRIVE_STRENGTH_12MA);
+    gpio_set_slew_rate(PIN_XCLK, GPIO_SLEW_RATE_FAST);
+    uint slice = pwm_gpio_to_slice_num(PIN_XCLK);
+    pwm_set_clkdiv(slice, 1.0f);
+    pwm_set_wrap(slice, 5);                                      // 150 MHz / 6 = 25 MHz
+    pwm_set_chan_level(slice, pwm_gpio_to_channel(PIN_XCLK), 3); // 50% duty
+    pwm_set_enabled(slice, true);
+}
+
+// QQVGA (160x120), YUV422
+static const uint8_t cam_regs[][2] = {
+    {0x11, 0x00}, // CLKRC: internal clock = XCLK (no divide) -> faster frame rate
+    {0x12, 0x00}, // COM7: YUV
+    {0x0C, 0x04}, // COM3: DCW enable
+    {0x3E, 0x1A}, // COM14: scaling PCLK, manual scaling, PCLK /4
+    {0x70, 0x3A}, // SCALING_XSC
+    {0x71, 0x35}, // SCALING_YSC
+    {0x72, 0x22}, // SCALING_DCWCTR: down sample by 4 (H and V)
+    {0x73, 0xF2}, // SCALING_PCLK_DIV: /4
+    {0xA2, 0x02}, // SCALING_PCLK_DELAY
+    {0x17, 0x16}, // HSTART
+    {0x18, 0x04}, // HSTOP
+    {0x32, 0xA4}, // HREF
+    {0x19, 0x02}, // VSTRT
+    {0x1A, 0x7A}, // VSTOP
+    {0x03, 0x0A}, // VREF
+    {0x3A, 0x04}, // TSLB: Y U Y V
+    {0x15, 0x20}, // COM10: PCLK does not toggle during horizontal blank
+    {0x40, 0xC0}, // COM15: output range 00-FF
+    {0x13, 0x27}, // COM8: slow + small-step AGC/AEC (less pumping), banding filter, AGC, AWB, AEC on
+    // ---- color: standard YUV color matrix ----
+    {0x4F, 0x80}, {0x50, 0x80}, {0x51, 0x00}, // MTX1-3
+    {0x52, 0x22}, {0x53, 0x5E}, {0x54, 0x80}, // MTX4-6
+    {0x58, 0x9E}, // MTXS: matrix signs
+    {0x3D, 0xC0}, // COM13: gamma on, UV auto saturation
+    {0x41, 0x38}, // COM16: AWB gain, edge/denoise auto
+    // ---- brightness: higher auto-exposure target + more gain allowed ----
+    {0x24, 0x95}, // AEW: upper limit of target brightness
+    {0x25, 0x33}, // AEB: lower limit
+    {0x26, 0xE3}, // VPT: fast-mode zone
+    {0x14, 0x38}, // COM9: max gain 16x
+    {0x55, BRIGHTNESS}, // BRIGHT
+    {0x56, 0x48}, // CONTRAS: slightly more contrast
+};
+
+static void camera_init(void) {
+    // Power-up per datasheet: PWDN = 0 (normal), RESET# held low, clock on, release reset
+    gpio_init(PIN_PWDN);  gpio_set_dir(PIN_PWDN,  GPIO_OUT); gpio_put(PIN_PWDN, 0);
+    gpio_init(PIN_RESET); gpio_set_dir(PIN_RESET, GPIO_OUT); gpio_put(PIN_RESET, 0);
+
+    xclk_init();
+    sleep_ms(10);
+    gpio_put(PIN_RESET, 1);
+    sleep_ms(100);              // datasheet: >= 1 ms after reset
+
+    // ---- Check 1: is XCLK leaving the RP2350? ----
+    int xt = count_toggles(PIN_XCLK, 2000);
+    snprintf(msg, sizeof msg, "1) XCLK toggles: %d (expect hundreds; 0 = no clock)\r\n", xt);
+    say(msg);
+
+    // ---- Check 2: is the camera alive? (PCLK/VSYNC run by default after reset) ----
+    gpio_init(PIN_PCLK);  gpio_set_dir(PIN_PCLK,  GPIO_IN);
+    gpio_init(PIN_VSYNC); gpio_set_dir(PIN_VSYNC, GPIO_IN);
+    gpio_init(PIN_HREF);  gpio_set_dir(PIN_HREF,  GPIO_IN);
+    int pt = count_toggles(PIN_PCLK, 2000);
+    int vt = count_toggles_ms(PIN_VSYNC, 300);
+    snprintf(msg, sizeof msg, "2) PCLK toggles: %d, VSYNC toggles in 300ms: %d (both > 0 = camera alive)\r\n", pt, vt);
+    say(msg);
+
+    // ---- Check 3: SCCB ----
+    sccb_init();
+    sleep_ms(10);
+    snprintf(msg, sizeof msg, "3) Bus idle: SDA=%d SCL=%d (expect 1 1)\r\n",
+             gpio_get(PIN_SDA), gpio_get(PIN_SCL));
+    say(msg);
+
+    int ack_pid = 0, ack_ver = 0;
+    uint8_t pid = sccb_read(0x0A, &ack_pid);
+    uint8_t ver = sccb_read(0x0B, &ack_ver);
+    uint8_t midh = sccb_read(0x1C, NULL);
+    uint8_t midl = sccb_read(0x1D, NULL);
+    snprintf(msg, sizeof msg, "4) PID=0x%02X VER=0x%02X MID=0x%02X%02X ack=%d (expect 76 73 7FA2)\r\n",
+             pid, ver, midh, midl, ack_pid && ack_ver);
+    say(msg);
+
+    if (pid != 0x76) {
+        say("Camera ID not read. Stopping.\r\n");
+        for (;;) tight_loop_contents();
+    }
+
+    sccb_write(0x12, 0x80);     // COM7: register reset
+    sleep_ms(100);
+    for (size_t i = 0; i < sizeof(cam_regs) / 2; i++)
+        sccb_write(cam_regs[i][0], cam_regs[i][1]);
+    sleep_ms(300);              // datasheet: ~10 frames to settle
+
+#if LOCK_EXPOSURE
+    // Let auto exposure/gain find the right level, then freeze it
+    sleep_ms(2000);
+    sccb_write(0x14, 0x39);     // COM9: max gain 16x + bit0 "Freeze AGC/AEC"
+    say("Exposure locked\r\n");
+#endif
+
+    int ok = 0;
+    uint8_t com7 = sccb_read(0x12, &ok);
+    snprintf(msg, sizeof msg, "5) Configured. COM7 readback=0x%02X (expect 00)\r\n", com7);
+    say(msg);
+}
+
+int main(void) {
+    uart_init(uart0, CAM_BAUD);
+    gpio_set_function(0, GPIO_FUNC_UART);
+    gpio_set_function(1, GPIO_FUNC_UART);
+    sleep_ms(500);
+    say("\r\nProton OV7670 test starting\r\n");
+
+    camera_init();
+
+    PIO pio = pio0;
+    pio_gpio_init(pio, PIN_PCLK);
+    pio_gpio_init(pio, PIN_HREF);
+    pio_gpio_init(pio, PIN_VSYNC);
+
+    uint sm = 0;
+    uint offset = pio_add_program(pio, &ov7670_cap_program);
+    ov7670_cap_program_init(pio, sm, offset, PIN_D0);
+
+    // DMA A: camera (PIO RX FIFO) -> frame
+    int ch = dma_claim_unused_channel(true);
+    dma_channel_config cfg = dma_channel_get_default_config(ch);
+    channel_config_set_transfer_data_size(&cfg, DMA_SIZE_32);
+    channel_config_set_read_increment(&cfg, false);
+    channel_config_set_write_increment(&cfg, true);
+    channel_config_set_dreq(&cfg, pio_get_dreq(pio, sm, false));
+
+    // DMA B: send buffer -> UART TX, runs while the next frame is captured
+    int tx = dma_claim_unused_channel(true);
+    dma_channel_config tcfg = dma_channel_get_default_config(tx);
+    channel_config_set_transfer_data_size(&tcfg, DMA_SIZE_8);
+    channel_config_set_read_increment(&tcfg, true);
+    channel_config_set_write_increment(&tcfg, false);
+    channel_config_set_dreq(&tcfg, DREQ_UART0_TX);
+
+    say("6) Capturing frames\r\n");
+    sleep_ms(20);
+
+    int k = 0;
+    for (;;) {
+        // 1) Capture one frame (meanwhile, DMA B may still be sending the last one)
+        pio_sm_clear_fifos(pio, sm);
+        dma_channel_configure(ch, &cfg, frame, &pio->rxf[sm], FRAME_BYTES / 4, true);
+        pio_sm_put_blocking(pio, sm, H - 1);        // lines - 1
+        pio_sm_put_blocking(pio, sm, W * 2 - 1);    // bytes per line - 1
+        dma_channel_wait_for_finish_blocking(ch);
+
+        // 2) Brightness (Y) only, full 160x120, packed into the free send buffer
+        extract_y((const uint8_t *)frame);
+
+        uint8_t *o = out[k];
+        o[0] = 0xAA; o[1] = 0x55; o[2] = 0xAA; o[3] = 0x55;
+        int n = HDR;
+#if PIXEL_BITS == 4
+        o[4] = MODE_GRAY4_160;
+        for (int i = 0; i < W * H; i += 2) {          // 2 pixels per byte
+            int a = (gray[i] + 8) >> 4;     if (a > 15) a = 15;
+            int b = (gray[i + 1] + 8) >> 4; if (b > 15) b = 15;
+            o[n++] = (uint8_t)((a << 4) | b);
+        }
+#else
+        o[4] = MODE_GRAY8_160;
+        for (int i = 0; i < W * H; i++) o[n++] = gray[i];
+#endif
+
+        // 3) Wait for the previous send to finish, then start this one in background
+        dma_channel_wait_for_finish_blocking(tx);
+        dma_channel_configure(tx, &tcfg, &uart_get_hw(uart0)->dr, o, n, true);
+        k ^= 1;
+    }
+}

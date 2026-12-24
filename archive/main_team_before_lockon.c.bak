@@ -1,0 +1,1271 @@
+// OV7670 camera test for the Purdue Proton (RP2350B)
+//
+// Camera control uses SCCB implemented exactly per the OmniVision SCCB spec
+// (bit-banged, open-drain, 100 kHz). SCCB's 9th bit is a "don't care" bit, so
+// unlike hardware I2C we never abort on a missing ACK - we just report it.
+//
+// Before talking SCCB, it checks that XCLK, PCLK and VSYNC are actually
+// toggling, which proves the camera is powered and clocked.
+//
+// Frames: 160x120 YUV422 captured with PIO + DMA. Y (brightness) is extracted
+// and sent to the PC through the debugger UART (GP0/GP1). Run viewer.py.
+//
+// INDEX-FINGER TRACKING (no ML), all 4 servos:
+//   MOTION: compare 3 frames in a row; keep cells that changed in both steps.
+//   JOIN  : grow moving cells by 1 so finger/hand/arm pieces form one blob.
+//   PICK  : while we have the finger, only look near it (others moving elsewhere
+//           are ignored); ignore blobs the size of a whole person.
+//   TIP   : point of the blob farthest from where the arm enters the picture
+//           (any pointing direction), kept on the same end as last frame,
+//           then sharpened to the exact pixel.
+//   FILTER: far jumps must repeat before we believe them; the tip is held
+//           briefly when the finger pauses.
+//
+// CONTROL: lamp_control.c (100 Hz). Each fingertip detection goes to
+//   lamp_vision_update(); lamp_control_step() runs every 10 ms, even while
+//   waiting for camera frames, and calls servo_write_deg() for all 4 joints,
+//   which are then sent together in one SYNC WRITE packet.
+//   While the arm is moving, the whole picture changes, so detection is paused
+//   until the arm has stopped (the motion detector needs a still camera).
+//   The detected fingertip is drawn as a cross in the image sent to the laptop.
+//   The old step-and-look controller is in main_step_controller.c.bak.
+
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include "pico/stdlib.h"
+#include "hardware/uart.h"
+#include "hardware/pio.h"
+#include "hardware/dma.h"
+#include "hardware/pwm.h"
+#include "ov7670.pio.h"
+#include "lamp_control.h"
+
+// ---------------- Pin map (Proton) ----------------
+#define PIN_D0     2    // D0-D7 = GP2-GP9 (consecutive, for PIO)
+#define PIN_PCLK   10   // also hard-coded in ov7670.pio
+#define PIN_HREF   11
+#define PIN_VSYNC  12   // also hard-coded in ov7670.pio
+#define PIN_RESET  13   // RESET#: 0 = reset, 1 = normal
+#define PIN_PWDN   14   // PWDN:   0 = normal, 1 = power down
+#define PIN_XCLK   15   // clock into camera (10-48 MHz, 45-55% duty)
+#define PIN_SDA    18   // SIO_D (needs pull-up to 3.3V)
+#define PIN_SCL    19   // SIO_C (needs pull-up to 3.3V)
+
+#define CAM_BAUD   3000000    // must match viewer.py and platformio.ini
+// Full 160x120 picture is always sent (no crop, no shrink).
+//   At 3 Mbaud (if the debugger keeps up):
+//   PIXEL_BITS 8 -> 19.2 KB/frame, ~15 fps     (256 shades, full quality)  <- current
+//   PIXEL_BITS 4 ->  9.6 KB/frame, ~30 fps     (16 shades of gray)
+//   If 3 Mbaud drops data, go back to 2000000 (8-bit ~10 fps)
+#define PIXEL_BITS 8
+#define BRIGHTNESS 0x20       // 0x00 = normal, 0x10-0x40 = brighter (bit 7 set = darker)
+#define LOCK_EXPOSURE 1       // 1 = fast auto-adjust for 3 s at startup, then freeze brightness
+                              // 0 = after 3 s, keep auto-adjusting slowly and smoothly
+#define Y_OFFSET   0          // byte order fix: 0 = YUYV; set 1 if image looks wrong
+
+// ---------------- Servos (STS3215 via Waveshare bus servo driver) ----------------
+#define SERVO_UART   uart1
+#define PIN_SERVO_TX 24       // UART1 TX -> driver UART input. Allowed: 24, 36, 40 (UART) or 22, 38, 42 (UART_AUX)
+#define SERVO_BAUD   1000000  // STS3215 default
+#define ID_YAW       1        // base_yaw
+#define ID_BPITCH    2        // base_pitch   (reach)
+#define ID_ELBOW     3        // elbow_pitch  (reach)
+#define ID_WPITCH    4        // wrist_pitch
+
+// Positions: 0-4095 = one full turn, 2048 = middle (after lelamp calibrate).
+// Angles, joint limits, home and sleep poses are now in lamp_control.c.
+#define STEPS_PER_DEG (4096.0f / 360.0f)
+#define STARTUP_SPEED 300     // steps/s for the first (slow) move to the sleep pose
+#define STARTUP_MS    4000    // time allowed for that move
+#define SERVO_ACC_START 20    // servo acceleration during the startup move (0 = max)
+#define SERVO_ACC_TRACK 0     // 0 = no servo ramp: lamp_control.c already limits accel
+
+// ---------------- Detection: MOTION (frame differencing) ----------------
+#define ENABLE_SERVOS 1       // 0 = only detect + draw (test detection safely first)
+                              // the controller still runs, it just doesn't send to the servos
+#define TRACKING     0        // 1 = follow the finger. 0 = system test: camera picture +
+                              //     center mark only, and when the lamp is on (touch pad 1)
+                              //     the base turns left and right by itself
+#define SWEEP_DEG    30.0f    // system test: how far left/right the base turns (deg)
+#define SWEEP_MS     4000     // system test: time for one full left-right-left swing
+#define CAM_FLIP_X   0        // 1 if the camera is mounted so left/right is mirrored
+#define CAM_FLIP_Y   1        // 1 if the camera is mounted upside down
+#define ARM_STILL_MS 60       // arm must be still this long before a frame is used for detection
+#define CELL         4        // image split into 4x4-pixel cells -> 40 x 30 grid
+#define GW           (W / CELL)
+#define GH           (H / CELL)
+#define DIFF_THRESH  15       // cell brightness change (0-255) that counts as motion
+                              //   raise if still background shows motion, lower if your hand isn't picked up
+#define MIN_CELLS    2        // smallest moving blob that counts (2 cells = a finger)
+#define GLOBAL_FRAC  35       // % of cells changing at once = camera/lighting moved -> ignore that frame
+#define NEAR_RADIUS  10       // cells (40 px): prefer the blob near the last hand position
+#define TRACK_TIP    1        // 1 = fingertip: point of the moving hand farthest from where the
+                              //     arm enters the picture (any pointing direction)
+                              // 0 = center of the blob
+#define MAX_CELLS    200      // moving blobs bigger than this (a person walking by) are ignored
+#define TIP_REFINE   1        // 1 = sharpen the fingertip to the exact pixel (not just the 4x4 cell)
+#define PIX_THRESH   20       // per-pixel change that counts as finger motion when sharpening
+#define JUMP_PX      30       // a detection this far (px) from the last fingertip...
+#define JUMP_CONFIRM 2        // ...must repeat this many frames in a row before we believe it
+#define HOLD_FRAMES  8        // keep the last fingertip this many frames when the finger pauses
+#define REACQUIRE    10       // while we have the finger, ONLY look near it; search the whole
+                              //   picture again after it's been missing this many frames (~1 s)
+#define LOST_FRAMES  30       // still frames without the finger before forgetting where it was
+#define SHOW_MOTION  1        // laptop view: gray dots = motion, white dots = chosen blob
+#define SMOOTH       0.5f     // 0..1: higher = follows faster, lower = smoother
+                              //   (only for the near-search / jump filter; the controller
+                              //    gets the raw fingertip and filters it itself)
+
+// Datasheet: "slave addresses are 42 for write and 43 for read"
+#define SCCB_W     0x42
+#define SCCB_R     0x43
+#define SCCB_HALF_US 5        // 5 us half-period = 100 kHz (spec max 400 kHz)
+
+#define W 160
+#define H 120
+#define FRAME_BYTES (W * H * 2)
+
+#define HDR 5                                   // 4 magic bytes + 1 mode byte
+#define OUT_MAX (HDR + W * H)
+#define MODE_GRAY8_160  0                       // mode byte: 160x120, 8 bits/pixel
+#define MODE_GRAY4_160  5                       // mode byte: 160x120, 4 bits/pixel
+
+static uint32_t frame[FRAME_BYTES / 4];         // raw YUYV from camera
+static uint8_t  out[2][OUT_MAX];                // two send buffers (ping-pong)
+static uint8_t  gray[W * H];                    // 160x120 brightness (Y) image
+
+// Y extraction: YUYV -> 160x120 grayscale
+static void extract_y(const uint8_t *yuyv) {
+    for (int i = 0; i < W * H; i++) gray[i] = yuyv[2 * i + Y_OFFSET];
+}
+
+static char msg[96];
+
+static void say(const char *s) { uart_puts(uart0, s); }
+
+// =====================================================================
+// SCCB (bit-banged, open drain)
+//   "0" = pin driven low (output, value 0)
+//   "1" = pin released (input) -> pull-up resistor makes it high
+// =====================================================================
+static inline void scl_low(void) { gpio_set_dir(PIN_SCL, GPIO_OUT); }
+static inline void sda_low(void) { gpio_set_dir(PIN_SDA, GPIO_OUT); }
+static inline void sda_rel(void) { gpio_set_dir(PIN_SDA, GPIO_IN); }
+static inline void dly(void)     { sleep_us(SCCB_HALF_US); }
+
+static void scl_rel(void) {
+    gpio_set_dir(PIN_SCL, GPIO_IN);
+    // allow the slave to hold SCL low (clock stretching), max 1 ms
+    absolute_time_t t = make_timeout_time_us(1000);
+    while (!gpio_get(PIN_SCL) && !time_reached(t)) tight_loop_contents();
+}
+
+static void sccb_init(void) {
+    gpio_init(PIN_SDA); gpio_put(PIN_SDA, 0); gpio_set_dir(PIN_SDA, GPIO_IN); gpio_pull_up(PIN_SDA);
+    gpio_init(PIN_SCL); gpio_put(PIN_SCL, 0); gpio_set_dir(PIN_SCL, GPIO_IN); gpio_pull_up(PIN_SCL);
+}
+
+static void sccb_start(void) {      // SDA falls while SCL high
+    sda_rel(); scl_rel(); dly();
+    sda_low(); dly();
+    scl_low(); dly();
+}
+
+static void sccb_stop(void) {       // SDA rises while SCL high
+    sda_low(); dly();
+    scl_rel(); dly();
+    sda_rel(); dly();
+}
+
+// Sends 8 bits MSB first + the 9th "don't care" bit. Returns 1 if slave pulled SDA low.
+static int sccb_write_byte(uint8_t b) {
+    for (int i = 7; i >= 0; i--) {
+        if (b & (1u << i)) sda_rel(); else sda_low();
+        dly();
+        scl_rel(); dly();
+        scl_low();
+    }
+    sda_rel(); dly();               // 9th bit: release SDA
+    scl_rel(); dly();
+    int ack = !gpio_get(PIN_SDA);
+    scl_low(); dly();
+    return ack;
+}
+
+// Reads 8 bits MSB first, then master sends NA (1) as the 9th bit.
+static uint8_t sccb_read_byte(void) {
+    uint8_t b = 0;
+    sda_rel();
+    for (int i = 0; i < 8; i++) {
+        dly();
+        scl_rel(); dly();
+        b = (b << 1) | (gpio_get(PIN_SDA) ? 1 : 0);
+        scl_low();
+    }
+    sda_rel(); dly();               // NA bit = 1
+    scl_rel(); dly();
+    scl_low(); dly();
+    return b;
+}
+
+// 3-phase write: ID, sub-address, data
+static int sccb_write(uint8_t reg, uint8_t val) {
+    sccb_start();
+    int a1 = sccb_write_byte(SCCB_W);
+    int a2 = sccb_write_byte(reg);
+    int a3 = sccb_write_byte(val);
+    sccb_stop();
+    sleep_ms(1);
+    return a1 && a2 && a3;
+}
+
+// 2-phase write (ID, sub-address) + stop, then 2-phase read (ID, data)
+static uint8_t sccb_read(uint8_t reg, int *acked) {
+    sccb_start();
+    int a1 = sccb_write_byte(SCCB_W);
+    int a2 = sccb_write_byte(reg);
+    sccb_stop();
+    dly();
+    sccb_start();
+    int a3 = sccb_write_byte(SCCB_R);
+    uint8_t v = sccb_read_byte();
+    sccb_stop();
+    if (acked) *acked = a1 && a2 && a3;
+    return v;
+}
+
+// =====================================================================
+// Signal checks
+// =====================================================================
+static int count_toggles(uint pin, int samples) {
+    int t = 0, last = gpio_get(pin);
+    for (int i = 0; i < samples; i++) {
+        int v = gpio_get(pin);
+        if (v != last) { t++; last = v; }
+    }
+    return t;
+}
+
+static int count_toggles_ms(uint pin, int ms) {
+    int t = 0, last = gpio_get(pin);
+    absolute_time_t end = make_timeout_time_ms(ms);
+    while (!time_reached(end)) {
+        int v = gpio_get(pin);
+        if (v != last) { t++; last = v; }
+    }
+    return t;
+}
+
+// =====================================================================
+// XCLK: 150 MHz / (XCLK_WRAP + 1), 50% duty, via PWM
+//   XCLK_WRAP 5  -> 25 MHz   (~15 fps max)
+//   XCLK_WRAP 11 -> 12.5 MHz (~7.5 fps max, much more tolerant of long jumper wires)
+// Stripes in the picture = PCLK edges missed/doubled on noisy wires. A gentle XCLK
+// edge (slow slew, low drive) rings less and couples less into PCLK and D0-D7.
+// =====================================================================
+#define XCLK_WRAP 5
+static void xclk_init(void) {
+    gpio_set_function(PIN_XCLK, GPIO_FUNC_PWM);
+    gpio_set_drive_strength(PIN_XCLK, GPIO_DRIVE_STRENGTH_12MA);
+    gpio_set_slew_rate(PIN_XCLK, GPIO_SLEW_RATE_FAST);
+    uint slice = pwm_gpio_to_slice_num(PIN_XCLK);
+    pwm_set_clkdiv(slice, 1.0f);
+    pwm_set_wrap(slice, XCLK_WRAP);
+    pwm_set_chan_level(slice, pwm_gpio_to_channel(PIN_XCLK), (XCLK_WRAP + 1) / 2); // 50% duty
+    pwm_set_enabled(slice, true);
+}
+
+// QQVGA (160x120), YUV422
+static const uint8_t cam_regs[][2] = {
+    {0x11, 0x00}, // CLKRC: internal clock = XCLK (no divide) -> faster frame rate
+    {0x12, 0x00}, // COM7: YUV
+    {0x0C, 0x04}, // COM3: DCW enable
+    {0x3E, 0x1A}, // COM14: scaling PCLK, manual scaling, PCLK /4
+    {0x70, 0x3A}, // SCALING_XSC
+    {0x71, 0x35}, // SCALING_YSC
+    {0x72, 0x22}, // SCALING_DCWCTR: down sample by 4 (H and V)
+    {0x73, 0xF2}, // SCALING_PCLK_DIV: /4
+    {0xA2, 0x02}, // SCALING_PCLK_DELAY
+    {0x17, 0x16}, // HSTART
+    {0x18, 0x04}, // HSTOP
+    {0x32, 0xA4}, // HREF
+    {0x19, 0x02}, // VSTRT
+    {0x1A, 0x7A}, // VSTOP
+    {0x03, 0x0A}, // VREF
+    {0x3A, 0x04}, // TSLB: Y U Y V
+    {0x15, 0x20}, // COM10: PCLK does not toggle during horizontal blank
+    {0x40, 0xC0}, // COM15: output range 00-FF
+    {0x13, 0xE7}, // COM8: FAST auto exposure/gain at startup so it reaches the right brightness quickly
+    // ---- color: standard YUV color matrix ----
+    {0x4F, 0x80}, {0x50, 0x80}, {0x51, 0x00}, // MTX1-3
+    {0x52, 0x22}, {0x53, 0x5E}, {0x54, 0x80}, // MTX4-6
+    {0x58, 0x9E}, // MTXS: matrix signs
+    {0x3D, 0xC0}, // COM13: gamma on, UV auto saturation
+    {0x41, 0x38}, // COM16: AWB gain, edge/denoise auto
+    // ---- brightness: higher auto-exposure target + more gain allowed ----
+    {0x24, 0x95}, // AEW: upper limit of target brightness
+    {0x25, 0x33}, // AEB: lower limit
+    {0x26, 0xE3}, // VPT: fast-mode zone
+    {0x14, 0x38}, // COM9: max gain 16x
+    {0x55, BRIGHTNESS}, // BRIGHT
+    {0x56, 0x48}, // CONTRAS: slightly more contrast
+};
+
+// Returns false if the camera doesn't answer (the lamp then runs without tracking)
+static bool camera_init(void) {
+    // Power-up per datasheet: PWDN = 0 (normal), RESET# held low, clock on, release reset
+    gpio_init(PIN_PWDN);  gpio_set_dir(PIN_PWDN,  GPIO_OUT); gpio_put(PIN_PWDN, 0);
+    gpio_init(PIN_RESET); gpio_set_dir(PIN_RESET, GPIO_OUT); gpio_put(PIN_RESET, 0);
+
+    xclk_init();
+    sleep_ms(10);
+    gpio_put(PIN_RESET, 1);
+    sleep_ms(100);              // datasheet: >= 1 ms after reset
+
+    // ---- Check 1: is XCLK leaving the RP2350? ----
+    int xt = count_toggles(PIN_XCLK, 2000);
+    snprintf(msg, sizeof msg, "1) XCLK toggles: %d (expect hundreds; 0 = no clock)\r\n", xt);
+    say(msg);
+
+    // ---- Check 2: is the camera alive? (PCLK/VSYNC run by default after reset) ----
+    gpio_init(PIN_PCLK);  gpio_set_dir(PIN_PCLK,  GPIO_IN);
+    gpio_init(PIN_VSYNC); gpio_set_dir(PIN_VSYNC, GPIO_IN);
+    gpio_init(PIN_HREF);  gpio_set_dir(PIN_HREF,  GPIO_IN);
+    int pt = count_toggles_ms(PIN_PCLK, 10);       // 10 ms: a working PCLK gives thousands
+    int vt = count_toggles_ms(PIN_VSYNC, 300);
+    snprintf(msg, sizeof msg, "2) PCLK toggles in 10ms: %d (expect 1000s), VSYNC in 300ms: %d (expect ~8)\r\n", pt, vt);
+    say(msg);
+
+    // ---- Check 3: SCCB ----
+    sccb_init();
+    sleep_ms(10);
+    snprintf(msg, sizeof msg, "3) Bus idle: SDA=%d SCL=%d (expect 1 1)\r\n",
+             gpio_get(PIN_SDA), gpio_get(PIN_SCL));
+    say(msg);
+
+    int ack_pid = 0, ack_ver = 0;
+    uint8_t pid = sccb_read(0x0A, &ack_pid);
+    uint8_t ver = sccb_read(0x0B, &ack_ver);
+    uint8_t midh = sccb_read(0x1C, NULL);
+    uint8_t midl = sccb_read(0x1D, NULL);
+    snprintf(msg, sizeof msg, "4) PID=0x%02X VER=0x%02X MID=0x%02X%02X ack=%d (expect 76 73 7FA2)\r\n",
+             pid, ver, midh, midl, ack_pid && ack_ver);
+    say(msg);
+
+    if (pid != 0x76) {
+        say("Camera ID not read: no camera. Servos + touch pads only.\r\n");
+        return false;
+    }
+
+    sccb_write(0x12, 0x80);     // COM7: register reset
+    sleep_ms(100);
+    for (size_t i = 0; i < sizeof(cam_regs) / 2; i++)
+        sccb_write(cam_regs[i][0], cam_regs[i][1]);
+    sleep_ms(300);              // datasheet: ~10 frames to settle
+
+    // Let fast auto exposure/gain settle on the right brightness first
+    sleep_ms(3000);
+#if LOCK_EXPOSURE
+    sccb_write(0x14, 0x39);     // COM9: freeze AGC/AEC at the settled level
+    say("Exposure locked\r\n");
+#else
+    sccb_write(0x13, 0x27);     // COM8: switch to slow, small-step auto (no pumping)
+    say("Exposure set to smooth auto\r\n");
+#endif
+
+    int ok = 0;
+    uint8_t com7 = sccb_read(0x12, &ok);
+    snprintf(msg, sizeof msg, "5) Configured. COM7 readback=0x%02X (expect 00)\r\n", com7);
+    say(msg);
+    return true;
+}
+
+// =====================================================================
+// STS3215 servos (Feetech protocol over UART1, write-only)
+//   Packet: FF FF | ID | LEN | INSTR | ADDR | DATA... | CHECKSUM
+//   LEN = (number of data bytes) + 3, CHECKSUM = ~(ID + LEN + INSTR + ADDR + DATA)
+// =====================================================================
+#define STS_WRITE        0x03
+#define STS_TORQUE_EN    0x28     // 1 = hold position
+#define STS_ACC          0x29     // acceleration
+#define STS_GOAL_POS     0x2A     // 2 bytes, low byte first
+
+static void sts_write(uint8_t id, uint8_t addr, const uint8_t *data, uint8_t len) {
+    uint8_t pkt[16];
+    int n = 0;
+    pkt[n++] = 0xFF; pkt[n++] = 0xFF;
+    pkt[n++] = id;
+    pkt[n++] = len + 3;
+    pkt[n++] = STS_WRITE;
+    pkt[n++] = addr;
+    for (int i = 0; i < len; i++) pkt[n++] = data[i];
+    uint8_t sum = 0;
+    for (int i = 2; i < n; i++) sum += pkt[i];
+    pkt[n++] = (uint8_t)~sum;
+    uart_write_blocking(SERVO_UART, pkt, n);
+    sleep_us(200);                       // small gap between packets
+}
+
+// Move all 4 servos in ONE packet so they start together (SYNC WRITE, broadcast ID 0xFE)
+#define STS_SYNC_WRITE 0x83
+__attribute__((unused)) static void servos_move_all(const uint8_t ids[4], const int pos[4]) {
+    uint8_t pkt[4 + 3 + 4 * 3 + 1];
+    int n = 0;
+    pkt[n++] = 0xFF; pkt[n++] = 0xFF;
+    pkt[n++] = 0xFE;                     // broadcast
+    pkt[n++] = (2 + 1) * 4 + 4;          // LEN = (data_len + 1) * N + 4
+    pkt[n++] = STS_SYNC_WRITE;
+    pkt[n++] = STS_GOAL_POS;             // start address
+    pkt[n++] = 2;                        // bytes per servo
+    for (int i = 0; i < 4; i++) {
+        int p = pos[i] < 0 ? 0 : (pos[i] > 4095 ? 4095 : pos[i]);
+        pkt[n++] = ids[i];
+        pkt[n++] = (uint8_t)(p & 0xFF);
+        pkt[n++] = (uint8_t)(p >> 8);
+    }
+    uint8_t sum = 0;
+    for (int i = 2; i < n; i++) sum += pkt[i];
+    pkt[n++] = (uint8_t)~sum;
+    uart_write_blocking(SERVO_UART, pkt, n);
+}
+
+#define STS_GOAL_SPEED   0x2E     // 2 bytes, steps/s (0 = max)
+
+static const uint8_t servo_ids[NJ] = { ID_YAW, ID_BPITCH, ID_ELBOW, ID_WPITCH };
+static int      servo_raw[NJ]      = { 2048, 2048, 2048, 2048 };   // latest command
+static int      servo_sent[NJ]     = { 2048, 2048, 2048, 2048 };   // last sent
+static uint32_t arm_moved_ms       = 0;                            // last time a command changed
+
+// Called by lamp_control.c: servo degrees -> raw steps (90 deg = 2048 = middle)
+void servo_write_deg(int joint, float deg) {
+    if (joint < 0 || joint >= NJ) return;
+    int raw = (int)lroundf(2048.0f + (deg - 90.0f) * STEPS_PER_DEG);
+    servo_raw[joint] = raw < 0 ? 0 : (raw > 4095 ? 4095 : raw);
+}
+
+__attribute__((unused)) static void servos_set_speed_acc(int speed, uint8_t acc) {
+    for (int i = 0; i < NJ; i++) {
+        uint8_t sp[2] = { (uint8_t)(speed & 0xFF), (uint8_t)(speed >> 8) };
+        sts_write(servo_ids[i], STS_ACC, &acc, 1);
+        sts_write(servo_ids[i], STS_GOAL_SPEED, sp, 2);
+    }
+}
+
+// Send the latest command; remember when the arm was last told to move
+static void servos_send(uint32_t now_ms) {
+    bool moved = false;
+    for (int i = 0; i < NJ; i++) {
+        int d = servo_raw[i] - servo_sent[i];
+        if (d > 1 || d < -1) moved = true;
+        servo_sent[i] = servo_raw[i];
+    }
+#if ENABLE_SERVOS
+    if (moved) arm_moved_ms = now_ms;    // only a REAL moving arm blurs the picture
+    servos_move_all(servo_ids, servo_raw);
+#else
+    (void)moved;
+    (void)now_ms;
+#endif
+}
+
+// =====================================================================
+// TOUCH PADS (CAP1203, software I2C) + RGB LAMP LED (PWM)
+//   Pad 1: lamp ON  -> light on  + arm wakes (sleep -> home -> tracking)
+//          lamp OFF -> light off + arm goes back to the sleep pose
+//   Pad 2: brightness up    (only while on, light only)
+//   Pad 3: brightness down  (only while on, light only)
+// If the touch sensor isn't found, the lamp just turns on at startup.
+// =====================================================================
+#define TOUCH_ENABLE 1
+#define CAP_SDA_PIN  20       // software I2C: any two free GPIOs
+#define CAP_SCL_PIN  22
+#define CAP_ADDR     0x28
+#define CAP_HALF_US  5        // 5 us half-period -> ~100 kHz
+#define TOUCH_POLL_MS 20
+
+#define LED_R_PIN    27       // RGB LED: pins -> 47 ohm -> these GPIOs
+#define LED_G_PIN    28
+#define LED_B_PIN    29
+#define LED_PWM_WRAP 999
+#define COMMON_ANODE 1        // 1 = long pin on 3.3V (GPIO LOW = on), 0 = long pin on GND
+#define R_SCALE      100      // white balance 0-100: lower R if pink, lower B if blue
+#define G_SCALE      100
+#define B_SCALE      100
+#define BRIGHT_START 50       // % at power-up
+#define BRIGHT_STEP  10
+
+static bool lamp_on = false;
+static int  brightness = BRIGHT_START;
+static bool touch_ok = false;
+static int  last_touch = 0;
+static uint32_t next_touch_ms = 0;
+
+// ---- software I2C (open drain: release = input + pull-up, low = drive 0) ----
+static void cap_release(uint pin) { gpio_set_dir(pin, GPIO_IN); }
+static void cap_low(uint pin)     { gpio_set_dir(pin, GPIO_OUT); }
+static void cap_delay(void)       { sleep_us(CAP_HALF_US); }
+
+static void cap_scl_high(void) {
+    cap_release(CAP_SCL_PIN);
+    for (int t = 0; t < 1000 && !gpio_get(CAP_SCL_PIN); t++) sleep_us(1);   // clock stretching
+    cap_delay();
+}
+static void cap_scl_low(void) { cap_low(CAP_SCL_PIN); cap_delay(); }
+
+static void cap_i2c_init(void) {
+    gpio_init(CAP_SDA_PIN); gpio_init(CAP_SCL_PIN);
+    gpio_put(CAP_SDA_PIN, 0); gpio_put(CAP_SCL_PIN, 0);
+    gpio_pull_up(CAP_SDA_PIN); gpio_pull_up(CAP_SCL_PIN);
+    cap_release(CAP_SDA_PIN); cap_release(CAP_SCL_PIN);
+    for (int i = 0; i < 9; i++) { cap_scl_low(); cap_scl_high(); }   // bus recovery
+    cap_low(CAP_SDA_PIN); cap_delay();
+    cap_scl_high();
+    cap_release(CAP_SDA_PIN); cap_delay();
+}
+
+static void cap_start(void) {
+    cap_release(CAP_SDA_PIN);
+    cap_scl_high();
+    cap_low(CAP_SDA_PIN); cap_delay();
+    cap_scl_low();
+}
+
+static void cap_stop(void) {
+    cap_low(CAP_SDA_PIN); cap_delay();
+    cap_scl_high();
+    cap_release(CAP_SDA_PIN); cap_delay();
+}
+
+static bool cap_write_byte(uint8_t b) {
+    for (int i = 7; i >= 0; i--) {
+        if (b & (1 << i)) cap_release(CAP_SDA_PIN); else cap_low(CAP_SDA_PIN);
+        cap_scl_high();
+        cap_scl_low();
+    }
+    cap_release(CAP_SDA_PIN);
+    cap_scl_high();
+    bool ack = !gpio_get(CAP_SDA_PIN);
+    cap_scl_low();
+    return ack;
+}
+
+static uint8_t cap_read_byte(bool ack) {
+    uint8_t b = 0;
+    cap_release(CAP_SDA_PIN);
+    for (int i = 0; i < 8; i++) {
+        cap_scl_high();
+        b = (b << 1) | gpio_get(CAP_SDA_PIN);
+        cap_scl_low();
+    }
+    if (ack) cap_low(CAP_SDA_PIN); else cap_release(CAP_SDA_PIN);
+    cap_scl_high();
+    cap_scl_low();
+    cap_release(CAP_SDA_PIN);
+    return b;
+}
+
+static int cap_read_reg(uint8_t reg) {
+    cap_start();
+    if (!cap_write_byte(CAP_ADDR << 1) || !cap_write_byte(reg)) { cap_stop(); return -1; }
+    cap_start();                                     // repeated start
+    if (!cap_write_byte((CAP_ADDR << 1) | 1)) { cap_stop(); return -1; }
+    uint8_t v = cap_read_byte(false);
+    cap_stop();
+    return v;
+}
+
+static void cap_write_reg(uint8_t reg, uint8_t val) {
+    cap_start();
+    if (cap_write_byte(CAP_ADDR << 1) && cap_write_byte(reg)) cap_write_byte(val);
+    cap_stop();
+}
+
+static void cap_clear_int(void) {
+    int c = cap_read_reg(0x00);
+    if (c >= 0) cap_write_reg(0x00, c & 0xFE);
+}
+
+// ---- LED ----
+static void led_write(uint pin, int level) {
+#if COMMON_ANODE
+    level = (LED_PWM_WRAP + 1) - level;              // inverted: pin high = LED off
+#endif
+    pwm_set_gpio_level(pin, level);
+}
+
+static void led_pin_init(uint pin) {
+    gpio_init(pin);                                  // OFF level first, so it's dark at boot
+    gpio_set_dir(pin, GPIO_OUT);
+    gpio_put(pin, COMMON_ANODE ? 1 : 0);
+    uint slice = pwm_gpio_to_slice_num(pin);
+    pwm_set_clkdiv(slice, 150.0f);                   // 1 MHz
+    pwm_set_wrap(slice, LED_PWM_WRAP);               // 1 kHz PWM
+    led_write(pin, 0);
+    pwm_set_enabled(slice, true);
+    gpio_set_function(pin, GPIO_FUNC_PWM);
+}
+
+static void led_set(int percent) {
+    int duty = percent * percent * (LED_PWM_WRAP + 1) / 10000;   // perceptual curve, 0..1000
+    led_write(LED_R_PIN, duty * R_SCALE / 100);
+    led_write(LED_G_PIN, duty * G_SCALE / 100);
+    led_write(LED_B_PIN, duty * B_SCALE / 100);
+}
+
+static void lamp_set_on(bool on) {
+    lamp_on = on;
+    led_set(on ? brightness : 0);
+    if (on) lamp_wake();                             // sleep -> home -> look for a finger
+    else    lamp_sleep();                            // back to the sleep pose
+    say(on ? "Lamp ON (waking)\r\n" : "Lamp OFF (sleeping)\r\n");
+}
+
+// Returns true if the CAP1203 was found and set up
+static bool touch_init(void) {
+    led_pin_init(LED_R_PIN);
+    led_pin_init(LED_G_PIN);
+    led_pin_init(LED_B_PIN);
+#if TOUCH_ENABLE
+    cap_i2c_init();
+    int product = -1;
+    for (int i = 0; i < 5 && product != 0x6D; i++) { product = cap_read_reg(0xFD); sleep_ms(10); }
+    if (product != 0x6D) {
+        snprintf(msg, sizeof msg, "Touch: CAP1203 not found (0xFD -> %d, expect 0x6D)\r\n", product);
+        say(msg);
+        return false;
+    }
+    cap_write_reg(0x1F, 0x6F);                       // sensitivity
+    cap_write_reg(0x27, 0x07);                       // interrupts on pads 1-3
+    cap_clear_int();
+    sleep_ms(500);
+    cap_write_reg(0x00, 0x00);                       // calibrate all three pads
+    cap_write_reg(0x21, 0x07);
+    cap_write_reg(0x26, 0x07);
+    sleep_ms(2000);                                  // don't touch the pads during this
+    cap_clear_int();
+    say("Touch: CAP1203 ready (pad 1 = on/off, 2 = brighter, 3 = dimmer)\r\n");
+    return true;
+#else
+    return false;
+#endif
+}
+
+static void touch_poll(void) {
+    int touch = cap_read_reg(0x03);
+    if (touch < 0) return;
+    if (touch) cap_clear_int();
+    int pressed = touch & ~last_touch;               // newly touched pads only
+    last_touch = touch;
+
+    if (pressed & 0x01) lamp_set_on(!lamp_on);       // pad 1: on/off (+ wake/sleep)
+    if (lamp_on && (pressed & 0x02)) {               // pad 2: brighter (light only)
+        brightness = brightness + BRIGHT_STEP > 100 ? 100 : brightness + BRIGHT_STEP;
+        led_set(brightness);
+    }
+    if (lamp_on && (pressed & 0x04)) {               // pad 3: dimmer (light only)
+        brightness = brightness - BRIGHT_STEP < 10 ? 10 : brightness - BRIGHT_STEP;
+        led_set(brightness);
+    }
+}
+
+// 100 Hz controller, run from every wait loop (catches up if a frame took long)
+static uint32_t next_ctrl_ms = 0;
+static void control_tick(void) {
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    if ((int32_t)(now - next_ctrl_ms) > 200) next_ctrl_ms = now;   // don't replay a long stall
+#if !TRACKING
+    // System test: once awake and at home, swing the base yaw left and right
+    static uint32_t sweep_t0 = 0;
+    if (lamp_on && lamp_state() == LAMP_SEARCH) {
+        if (!sweep_t0) sweep_t0 = now ? now : 1;
+        float ph = (float)((now - sweep_t0) % SWEEP_MS) / SWEEP_MS;
+        lamp_test_offset(J_YAW, SWEEP_DEG * sinf(6.2831853f * ph));
+    } else {
+        sweep_t0 = 0;
+        lamp_test_offset(J_YAW, 0.0f);        // off / waking / sleeping: no swing
+    }
+#endif
+    while ((int32_t)(now - next_ctrl_ms) >= 0) {
+        lamp_control_step(next_ctrl_ms);
+        servos_send(next_ctrl_ms);
+        next_ctrl_ms += 10;
+    }
+    if (touch_ok && (int32_t)(now - next_touch_ms) >= 0) {   // touch pads every 20 ms
+        next_touch_ms = now + TOUCH_POLL_MS;
+        touch_poll();
+    }
+}
+
+static void wait_dma(int ch) {
+    while (dma_channel_is_busy(ch)) control_tick();
+}
+
+// Wait for a camera frame, but give up after timeout_ms (PCLK/VSYNC stopped).
+static bool wait_frame(int ch, uint32_t timeout_ms) {
+    absolute_time_t end = make_timeout_time_ms(timeout_ms);
+    while (dma_channel_is_busy(ch)) {
+        if (time_reached(end)) { dma_channel_abort(ch); return false; }
+        control_tick();
+    }
+    return true;
+}
+
+// ---- Camera watchdog ----
+// A short power/GND glitch resets the OV7670 to its defaults (VGA, 640 wide).
+// Our capture then reads the wrong bytes -> grey stripes forever.
+// Every second: check a register we set. If it is back to default, load our settings again.
+static uint32_t cam_lock_at_ms = 0;     // when to freeze exposure after a reload (0 = none)
+
+static void camera_reload(uint32_t now_ms) {
+    sccb_write(0x12, 0x80);             // clean reset first
+    sleep_ms(5);
+    for (size_t i = 0; i < sizeof(cam_regs) / 2; i++)
+        sccb_write(cam_regs[i][0], cam_regs[i][1]);
+#if LOCK_EXPOSURE
+    cam_lock_at_ms = now_ms + 3000;     // let auto exposure settle, then freeze
+#else
+    sccb_write(0x13, 0x27);
+#endif
+}
+
+// Returns true if the camera had to be reloaded.
+static bool camera_check(uint32_t now_ms) {
+    if (cam_lock_at_ms && (int32_t)(now_ms - cam_lock_at_ms) >= 0) {
+        sccb_write(0x14, 0x39);         // COM9: freeze exposure
+        cam_lock_at_ms = 0;
+    }
+    int ack = 0;
+    uint8_t v = sccb_read(0x3E, &ack);  // COM14: we set 0x1A, default is 0x0E
+    if (!ack) { say("Camera not answering on SCCB (GP18/19, power?)\r\n"); return false; }
+    if (v != 0x1A) {
+        char m[80];
+        snprintf(m, sizeof m, "Camera was reset (COM14=0x%02X). Reloading settings\r\n", v);
+        say(m);
+        camera_reload(now_ms);
+        return true;
+    }
+    return false;
+}
+
+static void servos_init(void) {
+    lamp_init();                                   // controller starts at the SLEEP pose
+    lamp_control_step(to_ms_since_boot(get_absolute_time()));   // -> servo_raw = sleep pose
+#if ENABLE_SERVOS
+    uart_init(SERVO_UART, SERVO_BAUD);
+    gpio_set_function(PIN_SERVO_TX, (PIN_SERVO_TX % 4 == 2) ? GPIO_FUNC_UART_AUX : GPIO_FUNC_UART);
+    sleep_ms(100);
+    // Move SLOWLY to the sleep pose first: we don't know where the arm is right now
+    servos_set_speed_acc(STARTUP_SPEED, SERVO_ACC_START);
+    for (int i = 0; i < NJ; i++) {
+        uint8_t on = 1;
+        sts_write(servo_ids[i], STS_TORQUE_EN, &on, 1);
+    }
+    servos_move_all(servo_ids, servo_raw);
+    sleep_ms(STARTUP_MS);
+    servos_set_speed_acc(0, SERVO_ACC_TRACK);      // full speed: lamp_control.c limits motion
+#endif
+    for (int i = 0; i < NJ; i++) servo_sent[i] = servo_raw[i];
+    next_ctrl_ms = to_ms_since_boot(get_absolute_time());
+    // stays in the SLEEP pose: lamp_set_on(true) (touch pad 1) wakes it
+}
+
+// After servos_init: wait for pad 1, or turn on straight away if there are no touch pads
+static void lamp_start(void) {
+    if (touch_ok) say("Lamp asleep. Touch pad 1 to turn it on.\r\n");
+    else          lamp_set_on(true);
+}
+
+// =====================================================================
+// Hand finder: MOTION (three-frame difference)
+//   1) Average the image into a 40x30 grid of 4x4 cells (removes pixel noise)
+//   2) A cell is "moving" only if it changed between frames 1->2 AND 2->3.
+//      That keeps where the hand IS (frame 2) and drops the "ghost" where it was.
+//   3) Too many changed cells = the camera moved or the light changed -> ignore
+//   4) Group touching moving cells into blobs (flood fill)
+//   5) Pick the blob near the last hand, else the largest one
+// =====================================================================
+static uint8_t  cell_now[GW * GH], cell_p1[GW * GH], cell_p2[GW * GH];
+static uint8_t  mask[GW * GH];            // 0 = still, 1 = moving, 2 = chosen blob
+static uint8_t  joined[GW * GH];          // moving cells grown by 1 cell, so finger/hand/arm pieces join
+static uint16_t label[GW * GH];
+static uint16_t fstack[GW * GH];
+static int      history = 0;              // how many previous frames are stored (0-2)
+static uint8_t  prev_gray[W * H];         // clean copy of the previous frame (for sharpening)
+static bool     have_prev_gray = false;
+
+// Forget old frames (call after the lamp stops moving: the view has changed)
+__attribute__((unused)) static void motion_reset(void) { history = 0; memset(mask, 0, sizeof mask); }
+
+__attribute__((unused)) static bool find_hand(const uint8_t *g, int *hx, int *hy, int *size,
+                      bool have_last, float last_x, float last_y, bool only_near) {
+    // 1) cell averages
+    for (int cy = 0; cy < GH; cy++)
+        for (int cx = 0; cx < GW; cx++) {
+            int s = 0;
+            const uint8_t *p = g + (cy * CELL) * W + cx * CELL;
+            for (int y = 0; y < CELL; y++, p += W)
+                for (int x = 0; x < CELL; x++) s += p[x];
+            cell_now[cy * GW + cx] = (uint8_t)(s / (CELL * CELL));
+        }
+
+    if (history < 2) {                    // need two older frames first
+        memcpy(cell_p2, cell_p1, sizeof cell_p1);
+        memcpy(cell_p1, cell_now, sizeof cell_now);
+        history++;
+        memset(mask, 0, sizeof mask);
+        return false;
+    }
+
+    // 2) moving = changed in BOTH steps
+    int changed = 0;
+    for (int i = 0; i < GW * GH; i++) {
+        int d2 = (int)cell_now[i] - (int)cell_p1[i]; if (d2 < 0) d2 = -d2;
+        int d1 = (int)cell_p1[i]  - (int)cell_p2[i]; if (d1 < 0) d1 = -d1;
+        if (d2 > DIFF_THRESH) changed++;
+        mask[i]  = (d2 > DIFF_THRESH && d1 > DIFF_THRESH) ? 1 : 0;
+        label[i] = 0;
+    }
+    memcpy(cell_p2, cell_p1, sizeof cell_p1);
+    memcpy(cell_p1, cell_now, sizeof cell_now);
+
+    // 3) whole picture changed -> camera or lighting moved
+    if (changed * 100 > GLOBAL_FRAC * GW * GH) {
+        memset(mask, 0, sizeof mask);
+        return false;
+    }
+
+    // 4) Join pieces: grow every moving cell by 1 cell, so a finger, hand and arm
+    //    that move together become ONE blob instead of several fragments
+    for (int i = 0; i < GW * GH; i++) {
+        joined[i] = 0;
+        int x = i % GW, y = i / GW;
+        for (int dy = -1; dy <= 1 && !joined[i]; dy++)
+            for (int dx = -1; dx <= 1; dx++) {
+                int nx = x + dx, ny = y + dy;
+                if (nx >= 0 && nx < GW && ny >= 0 && ny < GH && mask[ny * GW + nx] == 1) { joined[i] = 1; break; }
+            }
+    }
+
+    // 5) blobs (stats count only the real moving cells): pick the one near the last
+    //    fingertip, else the largest
+    float lcx = last_x / CELL, lcy = last_y / CELL;
+    uint16_t nlab = 0, best_lab = 0;
+    int best_n = 0, best_near = 0;
+    float best_x = 0, best_y = 0;
+
+    for (int i = 0; i < GW * GH; i++) {
+        if (!joined[i] || label[i] != 0) continue;
+        nlab++;
+        int sp = 0, n = 0, sxs = 0, sys = 0;
+        fstack[sp++] = (uint16_t)i;
+        label[i] = nlab;
+        while (sp > 0) {
+            int j = fstack[--sp];
+            int x = j % GW, y = j / GW;
+            if (mask[j] == 1) { n++; sxs += x; sys += y; }
+            bool L = x > 0, R = x < GW - 1, U = y > 0, D = y < GH - 1;
+            int nb[8]  = { j - 1, j + 1, j - GW, j + GW,
+                           j - GW - 1, j - GW + 1, j + GW - 1, j + GW + 1 };
+            bool ok[8] = { L, R, U, D, U && L, U && R, D && L, D && R };
+            for (int q = 0; q < 8; q++)
+                if (ok[q] && joined[nb[q]] && label[nb[q]] == 0) {
+                    label[nb[q]] = nlab;
+                    fstack[sp++] = (uint16_t)nb[q];
+                }
+        }
+        if (n < MIN_CELLS || n > MAX_CELLS) continue;     // too small, or a whole person
+        float bx = (float)sxs / n, by = (float)sys / n;
+        float dx = bx - lcx, dy = by - lcy;
+        int near = have_last && (dx * dx + dy * dy <= NEAR_RADIUS * NEAR_RADIUS);
+        if (only_near && !near) continue;                // someone else moving elsewhere: ignore
+        if ((near && !best_near) || (near == best_near && n > best_n)) {
+            best_lab = nlab; best_n = n; best_near = near;
+            best_x = bx; best_y = by;
+        }
+    }
+    if (best_lab == 0) return false;
+
+    for (int i = 0; i < GW * GH; i++)
+        if (label[i] == best_lab && mask[i] == 1) mask[i] = 2;
+
+    float px = best_x, py = best_y;
+    bool refined = false;
+#if TRACK_TIP
+    // Fingertip = moving cells of the blob farthest from where the ARM ENTERS the
+    // picture. The arm side = the part of the blob closest to an image edge (when the
+    // blob touches the edge, that's exactly where the arm comes in; otherwise the hand
+    // end is still closer to the edge than the fingertip, which reaches into the picture).
+    int min_edge = 1000;
+    for (int i = 0; i < GW * GH; i++) {
+        if (label[i] != best_lab) continue;
+        int x = i % GW, y = i / GW, e = x;
+        if (y < e) e = y;
+        if (GW - 1 - x < e) e = GW - 1 - x;
+        if (GH - 1 - y < e) e = GH - 1 - y;
+        if (e < min_edge) min_edge = e;
+    }
+    float ex = 0, ey = 0; int en = 0;
+    for (int i = 0; i < GW * GH; i++) {
+        if (label[i] != best_lab) continue;
+        int x = i % GW, y = i / GW, e = x;
+        if (y < e) e = y;
+        if (GW - 1 - x < e) e = GW - 1 - x;
+        if (GH - 1 - y < e) e = GH - 1 - y;
+        if (e <= min_edge + 1) { ex += x; ey += y; en++; }
+    }
+    float ox = en ? ex / en : best_x, oy = en ? ey / en : best_y;   // where the arm comes from
+    float mx_c = ox, my_c = oy;                                      // (used for sharpening too)
+
+    float maxd = -1;
+    for (int i = 0; i < GW * GH; i++) {
+        if (label[i] != best_lab || mask[i] != 2) continue;
+        int x = i % GW, y = i / GW;
+        float dx = x - ox, dy = y - oy, d = dx * dx + dy * dy;
+        if (d > maxd) maxd = d;
+    }
+    if (maxd >= 0) {
+        float lim = sqrtf(maxd) - 1.5f;                // cells within 1.5 cells of the farthest
+        lim = lim > 0 ? lim * lim : 0;
+        float tx = 0, ty = 0; int tn = 0;
+        for (int i = 0; i < GW * GH; i++) {
+            if (label[i] != best_lab || mask[i] != 2) continue;
+            int x = i % GW, y = i / GW;
+            float dx = x - ox, dy = y - oy;
+            if (dx * dx + dy * dy >= lim) { tx += x; ty += y; tn++; }
+        }
+        px = tx / tn; py = ty / tn;
+
+        // Stay on the same end as last frame: if the OPPOSITE end of the blob is much
+        // closer to where the fingertip just was, it's the fingertip (stops flips to the palm)
+        if (have_last) {
+            float far2 = -1, qx = px, qy = py;
+            for (int i = 0; i < GW * GH; i++) {
+                if (label[i] != best_lab || mask[i] != 2) continue;
+                float dx = (i % GW) - px, dy = (i / GW) - py, d = dx * dx + dy * dy;
+                if (d > far2) { far2 = d; qx = i % GW; qy = i / GW; }
+            }
+            float ax = px - lcx, ay = py - lcy, bx2 = qx - lcx, by2 = qy - lcy;
+            float da = ax * ax + ay * ay, db = bx2 * bx2 + by2 * by2;
+            if (far2 > 4.0f && sqrtf(db) + 2.0f < sqrtf(da)) {   // 2 cells = 8 px closer
+                mx_c = px; my_c = py;          // sharpen away from the other (palm) end
+                px = qx; py = qy;
+            }
+        }
+    }
+#if TIP_REFINE
+    // Sharpen: look at the real pixels around the tip cell. Among pixels that changed
+    // since the last frame, take the ones farthest from the blob's middle.
+    if (have_prev_gray && maxd >= 0) {
+        int cxp = (int)(px * CELL + CELL / 2), cyp = (int)(py * CELL + CELL / 2);
+        float mx = mx_c * CELL + CELL / 2, my = my_c * CELL + CELL / 2;   // measure from the arm side
+        float bd = -1;
+        for (int y = cyp - 6; y <= cyp + 6; y++)
+            for (int x = cxp - 6; x <= cxp + 6; x++) {
+                if (x < 0 || x >= W || y < 0 || y >= H) continue;
+                int d = (int)g[y * W + x] - (int)prev_gray[y * W + x];
+                if (d < -PIX_THRESH || d > PIX_THRESH) {
+                    float dd = (x - mx) * (x - mx) + (y - my) * (y - my);
+                    if (dd > bd) bd = dd;
+                }
+            }
+        if (bd > 0) {
+            float lim = sqrtf(bd) - 2.0f;              // pixels within 2 px of the farthest
+            lim = lim > 0 ? lim * lim : 0;
+            float sx2 = 0, sy2 = 0; int sn = 0;
+            for (int y = cyp - 6; y <= cyp + 6; y++)
+                for (int x = cxp - 6; x <= cxp + 6; x++) {
+                    if (x < 0 || x >= W || y < 0 || y >= H) continue;
+                    int d = (int)g[y * W + x] - (int)prev_gray[y * W + x];
+                    if (d < -PIX_THRESH || d > PIX_THRESH) {
+                        float dd = (x - mx) * (x - mx) + (y - my) * (y - my);
+                        if (dd >= lim) { sx2 += x; sy2 += y; sn++; }
+                    }
+                }
+            *hx = (int)(sx2 / sn + 0.5f);
+            *hy = (int)(sy2 / sn + 0.5f);
+            refined = true;
+        }
+    }
+#endif
+#endif
+    if (!refined) {
+        *hx = (int)(px * CELL + CELL / 2);
+        *hy = (int)(py * CELL + CELL / 2);
+    }
+    *size = best_n;
+    return true;
+}
+
+// Show detected motion in the laptop view
+__attribute__((unused)) static void draw_motion(uint8_t *g) {
+    for (int i = 0; i < GW * GH; i++) {
+        if (!mask[i]) continue;
+        uint8_t v = (mask[i] == 2) ? 255 : 128;
+        int x = (i % GW) * CELL + 1, y = (i / GW) * CELL + 1;
+        g[y * W + x] = v; g[y * W + x + 1] = v;
+        g[(y + 1) * W + x] = v; g[(y + 1) * W + x + 1] = v;
+    }
+}
+
+// Draw a cross (for the laptop view)
+static void draw_cross(uint8_t *g, int cx, int cy, int size, uint8_t v) {
+    for (int d = -size; d <= size; d++) {
+        int x = cx + d, y = cy + d;
+        if (x >= 0 && x < W && cy >= 0 && cy < H) g[cy * W + x] = v;
+        if (y >= 0 && y < H && cx >= 0 && cx < W) g[y * W + cx] = v;
+    }
+}
+
+// =====================================================================
+// SERVO TEST (no camera needed): sleep pose -> home pose -> move each joint
+// +TEST_DEG and -TEST_DEG around home, one at a time, and print what you
+// should see. Uses the real controller, so speed and joint limits apply.
+// =====================================================================
+#define SERVO_TEST   0        // 1 = servo test only (no camera). 0 = normal tracking
+#define TEST_DEG     15.0f    // how far each joint moves from home (model deg)
+
+static void run_for_ms(uint32_t ms) {
+    uint32_t end = to_ms_since_boot(get_absolute_time()) + ms;
+    while ((int32_t)(to_ms_since_boot(get_absolute_time()) - end) < 0) control_tick();
+}
+
+__attribute__((unused)) static void servo_test(void) {
+    static const char *name[NJ] = { "YAW (ID 1)", "BASE (ID 2)", "ELBOW (ID 3)", "WRIST (ID 4)" };
+    static const char *plus[NJ] = { "head turns to the lamp's LEFT",
+                                    "lower arm tilts BACK / up",
+                                    "upper arm rotates UP",
+                                    "head tilts UP" };
+#if !ENABLE_SERVOS
+    say("ENABLE_SERVOS is 0: nothing will move. Set it to 1.\r\n");
+#endif
+    say("Servo test: moving SLOWLY to the SLEEP pose...\r\n");
+    servos_init();                                 // sleep pose
+    lamp_wake();                                   // (the test ignores the touch pads)
+    say("Moving to the HOME pose...\r\n");
+    uint32_t t0 = to_ms_since_boot(get_absolute_time());
+    while (lamp_state() != LAMP_SEARCH &&
+           to_ms_since_boot(get_absolute_time()) - t0 < 15000) control_tick();
+    say(lamp_state() == LAMP_SEARCH ? "At HOME.\r\n" : "HOME not reached in 15 s (joint limit?)\r\n");
+    run_for_ms(2000);
+
+    for (int j = 0; j < NJ; j++) {
+        snprintf(msg, sizeof msg, "\r\n%s +%d deg: expect %s\r\n", name[j], (int)TEST_DEG, plus[j]);
+        say(msg);
+        lamp_test_offset(j, +TEST_DEG); run_for_ms(2500);
+        lamp_test_offset(j, 0);         run_for_ms(2000);
+        snprintf(msg, sizeof msg, "%s -%d deg: expect the OPPOSITE\r\n", name[j], (int)TEST_DEG);
+        say(msg);
+        lamp_test_offset(j, -TEST_DEG); run_for_ms(2500);
+        lamp_test_offset(j, 0);         run_for_ms(2000);
+    }
+    say("\r\nServo test done. Holding HOME. Press reset to run again.\r\n");
+    for (;;) control_tick();
+}
+
+int main(void) {
+    uart_init(uart0, CAM_BAUD);
+    gpio_set_function(0, GPIO_FUNC_UART);
+    gpio_set_function(1, GPIO_FUNC_UART);
+    sleep_ms(500);
+    say("\r\nProton OV7670 test starting\r\n");
+
+#if SERVO_TEST
+    servo_test();                                  // never returns
+#endif
+
+    touch_ok = touch_init();                       // LED off first, then the touch pads
+
+    if (!camera_init()) {
+        // No camera: the lamp still turns on/off and wakes/sleeps from the pads
+        servos_init();
+        lamp_start();
+        for (;;) control_tick();
+    }
+
+    PIO pio = pio0;
+    pio_gpio_init(pio, PIN_PCLK);
+    pio_gpio_init(pio, PIN_HREF);
+    pio_gpio_init(pio, PIN_VSYNC);
+
+    uint sm = 0;
+    uint offset = pio_add_program(pio, &ov7670_cap_program);
+    ov7670_cap_program_init(pio, sm, offset, PIN_D0);
+
+    // DMA A: camera (PIO RX FIFO) -> frame
+    int ch = dma_claim_unused_channel(true);
+    dma_channel_config cfg = dma_channel_get_default_config(ch);
+    channel_config_set_transfer_data_size(&cfg, DMA_SIZE_32);
+    channel_config_set_read_increment(&cfg, false);
+    channel_config_set_write_increment(&cfg, true);
+    channel_config_set_dreq(&cfg, pio_get_dreq(pio, sm, false));
+
+    // DMA B: send buffer -> UART TX, runs while the next frame is captured
+    int tx = dma_claim_unused_channel(true);
+    dma_channel_config tcfg = dma_channel_get_default_config(tx);
+    channel_config_set_transfer_data_size(&tcfg, DMA_SIZE_8);
+    channel_config_set_read_increment(&tcfg, true);
+    channel_config_set_write_increment(&tcfg, false);
+    channel_config_set_dreq(&tcfg, DREQ_UART0_TX);
+
+    servos_init();
+#if ENABLE_SERVOS
+    say("7) Servos on\r\n");
+#else
+    say("7) ENABLE_SERVOS = 0: controller runs, servos not driven\r\n");
+#endif
+    lamp_start();
+    say("6) Capturing frames\r\n");
+    sleep_ms(20);
+
+    // Detection state
+    float sx = W / 2, sy = H / 2;                 // smoothed fingertip (for near-search only)
+    bool have_last = false;                       // do we know where the finger was?
+    bool was_moving = false;
+    int jump_n = 0, hold = HOLD_FRAMES;           // jump confirmation, pause hold
+    int miss = 1000;                              // frames since the finger was last seen
+    float jump_x = 0, jump_y = 0;
+
+    int k = 0;
+    uint32_t next_cam_check = 0;
+    int bad_frames = 0;
+    for (;;) {
+        // 0) Once a second: make sure the camera still has our settings
+        uint32_t now0 = to_ms_since_boot(get_absolute_time());
+        if ((int32_t)(now0 - next_cam_check) >= 0) {
+            next_cam_check = now0 + 1000;
+            camera_check(now0);
+        }
+
+        // 1) Capture one frame (meanwhile, DMA B may still be sending the last one)
+        //    Restart the PIO program every frame, so a missed PCLK edge can only
+        //    spoil one frame instead of shifting every frame after it.
+        uint32_t frame_start_ms = now0;
+        pio_sm_set_enabled(pio, sm, false);
+        pio_sm_clear_fifos(pio, sm);
+        pio_sm_restart(pio, sm);
+        pio_sm_exec(pio, sm, pio_encode_jmp(offset));
+        dma_channel_configure(ch, &cfg, frame, &pio->rxf[sm], FRAME_BYTES / 4, true);
+        pio_sm_set_enabled(pio, sm, true);
+        pio_sm_put_blocking(pio, sm, H - 1);        // lines - 1
+        pio_sm_put_blocking(pio, sm, W * 2 - 1);    // bytes per line - 1
+        if (!wait_frame(ch, 500)) {                 // runs the 100 Hz controller while waiting
+            if (++bad_frames % 4 == 1)
+                say("No frame in 500 ms: PCLK (GP10) / HREF (GP11) / VSYNC (GP12) wire loose?\r\n");
+            next_cam_check = 0;                     // check the camera right away
+            continue;
+        }
+        bad_frames = 0;
+        uint32_t frame_ms = to_ms_since_boot(get_absolute_time());
+
+        // 2) Brightness (Y) only, full 160x120
+        extract_y((const uint8_t *)frame);
+#if CAM_FLIP_X || CAM_FLIP_Y
+        for (int y = 0; y < (CAM_FLIP_Y ? H / 2 : H); y++)
+            for (int x = 0; x < (CAM_FLIP_Y ? W : W / 2); x++) {
+                int x2 = CAM_FLIP_X ? W - 1 - x : x, y2 = CAM_FLIP_Y ? H - 1 - y : y;
+                uint8_t t = gray[y * W + x]; gray[y * W + x] = gray[y2 * W + x2]; gray[y2 * W + x2] = t;
+            }
+#endif
+
+#if !TRACKING
+        // System test: no finger detection, just the picture and a center mark
+        (void)frame_start_ms; (void)frame_ms;
+        (void)sx; (void)sy; (void)have_last; (void)was_moving;
+        (void)jump_n; (void)hold; (void)miss; (void)jump_x; (void)jump_y;
+        control_tick();
+        draw_cross(gray, W / 2, H / 2, 8, 255);       // white cross = image center
+        draw_cross(gray, W / 2, H / 2, 2, 0);
+#else
+        // Was the arm moving at any point while this frame was taken (or just before)?
+        // Then everything in the picture "moved": don't look for the finger.
+        bool moving = (int32_t)(arm_moved_ms + ARM_STILL_MS - frame_start_ms) > 0;
+
+        int hx = 0, hy = 0, size = 0;
+        bool found = false;
+        if (moving) {
+            motion_reset();                           // old frames show a different view
+            have_prev_gray = false;
+            was_moving = true;
+            hold = HOLD_FRAMES;                       // don't draw a stale fingertip
+        } else {
+            if (was_moving) {
+                // arm just stopped: it was aiming at the finger, so expect it near the center
+                was_moving = false;
+                sx = W / 2; sy = H / 2;
+                hold = HOLD_FRAMES;
+            }
+            found = find_hand(gray, &hx, &hy, &size, have_last, sx, sy,
+                              have_last && miss < REACQUIRE);
+            memcpy(prev_gray, gray, sizeof prev_gray);   // clean copy for next frame (before drawing)
+            have_prev_gray = true;
+        }
+
+        // Ignore one-frame jumps (e.g. someone else moving): a detection far from the
+        // last fingertip only counts once it shows up there JUMP_CONFIRM frames in a row.
+        if (found && have_last) {
+            float jx = hx - sx, jy = hy - sy;
+            if (jx * jx + jy * jy > JUMP_PX * JUMP_PX) {
+                float cx = hx - jump_x, cy = hy - jump_y;
+                if (jump_n > 0 && cx * cx + cy * cy < JUMP_PX * JUMP_PX) jump_n++;
+                else jump_n = 1;
+                jump_x = hx; jump_y = hy;
+                if (jump_n < JUMP_CONFIRM) found = false;
+                else { jump_n = 0; have_last = false; }   // confirmed: jump straight there
+            } else {
+                jump_n = 0;
+            }
+        }
+        bool fresh = found;                          // a real detection this frame
+        if (!moving) miss = fresh ? 0 : (miss < 1000 ? miss + 1 : miss);
+        if (!moving && miss > LOST_FRAMES) have_last = false;   // long gone: search everywhere
+
+        if (found) {
+            if (!have_last) { sx = hx; sy = hy; }     // new finger: jump straight to it
+            have_last = true;
+            sx = (1.0f - SMOOTH) * sx + SMOOTH * hx;
+            sy = (1.0f - SMOOTH) * sy + SMOOTH * hy;
+
+            // Hand the RAW fingertip to the controller (it filters it itself)
+            vision_meas_t m = { .valid = true, .cx = (float)hx, .cy = (float)hy,
+                                .vx = 0, .vy = 0, .t_ms = frame_ms };
+            lamp_vision_update(&m, to_ms_since_boot(get_absolute_time()));
+        }
+        control_tick();
+
+        // Overlay for the laptop view
+#if SHOW_MOTION
+        draw_motion(gray);                            // gray dots = motion, white = chosen blob
+#endif
+        // finger paused (no motion): keep showing where it was for a moment
+        if (fresh) hold = 0;
+        else if (have_last && hold < HOLD_FRAMES) {
+            hold++;
+            hx = (int)sx; hy = (int)sy;
+            found = true;
+        }
+        if (found) draw_cross(gray, hx, hy, 6, 255);  // white cross = fingertip
+        draw_cross(gray, W / 2, H / 2, 2, 0);         // black dot = image center
+#endif
+
+        uint8_t *o = out[k];
+        o[0] = 0xAA; o[1] = 0x55; o[2] = 0xAA; o[3] = 0x55;
+        int n = HDR;
+#if PIXEL_BITS == 4
+        o[4] = MODE_GRAY4_160;
+        for (int i = 0; i < W * H; i += 2) {          // 2 pixels per byte
+            int a = (gray[i] + 8) >> 4;     if (a > 15) a = 15;
+            int b = (gray[i + 1] + 8) >> 4; if (b > 15) b = 15;
+            o[n++] = (uint8_t)((a << 4) | b);
+        }
+#else
+        o[4] = MODE_GRAY8_160;
+        for (int i = 0; i < W * H; i++) o[n++] = gray[i];
+#endif
+
+        // 3) Wait for the previous send to finish, then start this one in background
+        wait_dma(tx);
+        dma_channel_configure(tx, &tcfg, &uart_get_hw(uart0)->dr, o, n, true);
+        k ^= 1;
+    }
+}

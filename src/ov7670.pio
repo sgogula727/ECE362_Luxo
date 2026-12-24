@@ -1,0 +1,49 @@
+.program ov7670_cap
+
+; Line-synchronized OV7670 capture.
+; D0-D7 - IN pins (GP2-GP9), set by the init function below
+; PCLK  - GP10, HREF - GP11, VSYNC - GP12 (hard-coded in the waits)
+;
+; CPU sends two words:
+;   1) number of lines - 1        -> Y
+;   2) bytes per line - 1         -> stays in OSR, copied to X every line
+; Each line starts fresh on HREF rising, takes exactly that many bytes,
+; then waits for HREF to fall.
+
+.wrap_target
+    pull block          ; lines - 1
+    out y, 32
+    pull block          ; bytes per line - 1 (kept in OSR)
+    wait 1 gpio 12      ; VSYNC high...
+    wait 0 gpio 12      ; ...then low = new frame
+line_loop:
+    mov x, osr          ; reload byte counter for this line
+    wait 1 gpio 11      ; HREF high = row starts
+byte_loop:
+    wait 0 gpio 10      ; PCLK low
+    wait 1 gpio 10      ; PCLK rising edge = data valid
+    in pins, 8          ; read D0-D7
+    jmp x-- byte_loop
+    wait 0 gpio 11      ; HREF low = row ended
+    jmp y-- line_loop
+.wrap
+
+% c-sdk {
+static inline void ov7670_cap_program_init(PIO pio, uint sm, uint offset, uint pin_d0) {
+    pio_sm_set_enabled(pio, sm, false);
+
+    // D0-D7 are PIO inputs
+    for (uint i = 0; i < 8; i++) pio_gpio_init(pio, pin_d0 + i);
+    pio_sm_set_consecutive_pindirs(pio, sm, pin_d0, 8, false);
+
+    pio_sm_config c = ov7670_cap_program_get_default_config(offset);
+    sm_config_set_in_pins(&c, pin_d0);
+    // Shift right + autopush every 32 bits: 4 bytes packed per word,
+    // first byte ends up in the lowest byte (correct order in memory)
+    sm_config_set_in_shift(&c, true, true, 32);
+    sm_config_set_clkdiv(&c, 1.0f);   // full 150 MHz so no PCLK edge is missed
+
+    pio_sm_init(pio, sm, offset, &c);
+    pio_sm_set_enabled(pio, sm, true);
+}
+%}
